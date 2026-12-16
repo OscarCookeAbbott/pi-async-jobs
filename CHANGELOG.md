@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+- Show job titles instead of IDs by default. Set `asyncJobs.showIds` to `true` to restore IDs in the UI.
+
 ## 0.11.1
 
 - Keep the widget and `bash_check` in agreement while an owned job's output is still draining.

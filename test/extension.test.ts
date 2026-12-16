@@ -64,7 +64,7 @@ function harness(dir: string, settings: Record<string, unknown> = {}, sessionId 
     registerTool: (definition: ToolDefinition<TSchema, Details>) => tools.set(definition.name, definition),
     registerCommand: (_name: string, definition: any) => { command = definition; },
     registerMessageRenderer: (name: string, renderer: Function) => renderers.set(name, renderer),
-    getSettings: () => settings,
+    getSettings: () => ({ ...settings, asyncJobs: { showIds: true, ...(settings.asyncJobs as object | undefined) } }),
     events: { on: bus.on, emit: (name: string, payload: unknown) => {
       if (name === "notifications:notify") {
         if (failNotifications) throw new Error("Notification listener unavailable");
@@ -533,6 +533,23 @@ test("running jobs appear in the widget and can be inspected, fed, and killed", 
   assert.ok(finished.some((line) => line.includes(id)));
   await waitUntil(() => h.messages.length > 0);
   assert.deepEqual(h.widgetLines(), []);
+});
+
+test("jobs show titles without IDs by default but keep IDs in tool results", async (t) => {
+  const h = await setup(t, { configure: async () => ({ asyncJobs: { showIds: undefined } }) });
+  const started = await h.call("bash_async", { title: "Run build", command: "cat" });
+  const { id } = started.details!;
+  assert.match(h.widgetLines()[1], /^Run build · /);
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  const tool = h.tools.get("bash_check")!;
+  const call = (tool.renderCall! as Function)({ id }, theme, {}).render(80).join("\n").trim();
+  assert.equal(call, "bash_check Run build");
+  const checked = await h.call("bash_check", { id });
+  assert.match(h.text(checked), new RegExp(`\\[${id}\\] Run build`));
+  const display = (tool.renderResult! as Function)(checked, { expanded: true }, theme, {}).render(80).join("\n");
+  assert.match(display, /Job running: Run build/);
+  assert.ok(!display.includes(`[${id}]`));
+  await h.call("bash_kill", { id });
 });
 
 test("fullscreen widget clicks reveal only the selected job command and metadata", async (t) => {

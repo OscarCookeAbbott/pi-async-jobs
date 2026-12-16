@@ -35,20 +35,21 @@ export function jobOutcome(job: JobOutcomeInput): JobOutcome {
   return "failure";
 }
 
-export function formatJobSummary(job: JobCompletion | JobStatus, includeRuntime = true): string {
+export function formatJobSummary(job: JobCompletion | JobStatus, includeRuntime = true, showIds = true): string {
   const status = "running" in job && job.running ? "running"
     : job.timedOut ? `timed out after ${job.record.timeout}s`
     : job.signal ? `terminated (${job.signal})`
     : job.exitCode === 0 ? "succeeded"
     : job.exitCode === null ? "finished (exit unknown)"
     : `failed (exit ${job.exitCode})`;
-  return `Job ${status}: [${job.id}] ${jobLabel(job.record)}${includeRuntime ? ` (${job.runtimeSeconds}s)` : ""}`;
+  return `Job ${status}: ${showIds ? `[${job.id}] ` : ""}${jobLabel(job.record)}${includeRuntime ? ` (${job.runtimeSeconds}s)` : ""}`;
 }
 
-function output(id: string, tail: LogTail): string {
-  if (tail.error) return `Output [${id}] unavailable (${tail.error}).`;
+function output(id: string | undefined, tail: LogTail): string {
+  const heading = id ? `Output [${id}]` : "Output";
+  if (tail.error) return `${heading} unavailable (${tail.error}).`;
   if (!tail.text && !tail.truncated) return "";
-  return `Output [${id}]${tail.truncated ? " (truncated)" : ""}:\n${tail.text}`;
+  return `${heading}${tail.truncated ? " (truncated)" : ""}:\n${tail.text}`;
 }
 
 function needsLog(job: JobCompletion | JobStatus, tail: LogTail): boolean {
@@ -56,7 +57,7 @@ function needsLog(job: JobCompletion | JobStatus, tail: LogTail): boolean {
   return tail.truncated || !!tail.error || (!running && (job.exitCode !== 0 || job.timedOut || !!job.signal));
 }
 
-export function formatCompletions(jobs: readonly CompletionFeedback[]): string {
+export function formatCompletions(jobs: readonly CompletionFeedback[], showIds = true): string {
   if (!jobs.length) return "";
   const unsuccessful = jobs.filter(({ completion: job }) => job.timedOut || job.signal || (job.exitCode !== null && job.exitCode !== 0)).length;
   const unknown = jobs.filter(({ completion: job }) => job.exitCode === null && !job.signal && !job.timedOut).length;
@@ -64,20 +65,20 @@ export function formatCompletions(jobs: readonly CompletionFeedback[]): string {
   const directories = [...new Set(jobs.map(({ completion }) => dirname(completion.record.log_path)))];
   const locations = jobs.length > 1 && jobs.every(({ completion: job }) => basename(job.record.log_path) === `${job.id}.log`)
     ? directories.map((dir) => join(dir, "<id>.log")).join("; ")
-    : jobs.map(({ completion: job }) => `[${job.id}] ${job.record.log_path}`).join("\n");
+    : jobs.map(({ completion: job }) => `${showIds ? `[${job.id}] ` : ""}${job.record.log_path}`).join("\n");
   const logs = truncateHead(`Logs: ${locations}`, { maxBytes: 4096, maxLines: 1000 });
   const notice = "[Completion details truncated; inspect the listed log files.]";
   const budget = MAX_COMPLETION_BYTES - Buffer.byteLength(heading + logs.content + notice) - 8;
   // Keep statuses ahead of output so a verbose job cannot bury later failures.
-  const headers = truncateHead(jobs.map(({ completion }) => formatJobSummary(completion)).join("\n"), { maxBytes: Math.floor(budget / 2), maxLines: 10000 });
-  const tails = truncateHead(jobs.map(({ completion, tail }) => output(completion.id, tail)).filter(Boolean).join("\n\n"), { maxBytes: budget - Buffer.byteLength(headers.content), maxLines: 10000 });
+  const headers = truncateHead(jobs.map(({ completion }) => formatJobSummary(completion, true, showIds)).join("\n"), { maxBytes: Math.floor(budget / 2), maxLines: 10000 });
+  const tails = truncateHead(jobs.map(({ completion, tail }) => output(showIds ? completion.id : undefined, tail)).filter(Boolean).join("\n\n"), { maxBytes: budget - Buffer.byteLength(headers.content), maxLines: 10000 });
   const truncated = headers.truncated || tails.truncated;
   const showLogs = truncated || jobs.some(({ completion, tail }) => needsLog(completion, tail));
   return [heading.trimEnd(), headers.content, tails.content, showLogs ? logs.content : "", truncated || (showLogs && logs.truncated) ? notice : ""].filter(Boolean).join("\n");
 }
 
-export function formatStatus(status: JobStatus, options: { includeRuntime?: boolean } = {}): string {
-  return [formatJobSummary(status, options.includeRuntime !== false), output(status.id, status.tail), needsLog(status, status.tail) ? `Log: ${status.record.log_path}` : ""].filter(Boolean).join("\n");
+export function formatStatus(status: JobStatus, options: { includeRuntime?: boolean; showIds?: boolean } = {}): string {
+  return [formatJobSummary(status, options.includeRuntime !== false, options.showIds !== false), output(options.showIds !== false ? status.id : undefined, status.tail), needsLog(status, status.tail) ? `Log: ${status.record.log_path}` : ""].filter(Boolean).join("\n");
 }
 
 export function formatJobDuration(seconds: number): string {
@@ -89,17 +90,18 @@ export function formatJobDuration(seconds: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
 }
 
-export function formatMetadata(metadata: JobMetadata): string {
-  return `Job [${metadata.id}] · PID ${metadata.pid} · PGID ${metadata.pgid}${metadata.title ? `\nTitle: ${commandLabel(metadata.title)}` : ""}\nLog: ${metadata.logPath}\nCommand:\n${metadata.command}`;
+export function formatMetadata(metadata: JobMetadata, showIds = true): string {
+  const heading = showIds ? `Job [${metadata.id}]` : jobLabel(metadata);
+  return `${heading} · PID ${metadata.pid} · PGID ${metadata.pgid}${showIds && metadata.title ? `\nTitle: ${commandLabel(metadata.title)}` : ""}\nLog: ${metadata.logPath}\nCommand:\n${metadata.command}`;
 }
 
-export function formatJobLine(id: string, command: string, runtimeSeconds: number, width?: number): string {
+export function formatJobLine(id: string | undefined, command: string, runtimeSeconds: number, width?: number): string {
   const minutes = Math.floor(runtimeSeconds / 60);
   const seconds = String(runtimeSeconds % 60).padStart(2, "0");
   let duration = `${runtimeSeconds}s`;
   if (minutes >= 60) duration = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}:${seconds}`;
   else if (minutes) duration = `${minutes}:${seconds}`;
-  const label = `[${id}] ${commandLabel(command)}`;
+  const label = `${id ? `[${id}] ` : ""}${commandLabel(command)}`;
   const suffix = ` · ${duration}`;
   if (width === undefined) return label + suffix;
   const labelWidth = width - visibleWidth(suffix);

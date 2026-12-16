@@ -106,23 +106,30 @@ function expandableMessage(message: MessageIdentity, expanded: boolean, build: (
   };
 }
 
-const renderStartedResult: NonNullable<ToolDefinition["renderResult"]> = (result, options, theme, context) => {
+type ResultArgs = Parameters<NonNullable<ToolDefinition["renderResult"]>>;
+function renderStartedResult(showIds: boolean, ...[result, options, theme, context]: ResultArgs) {
   const metadata = result.details as JobMetadata | undefined;
-  if (context?.isError || options.isPartial || typeof metadata?.command !== "string" || typeof metadata.id !== "string") return renderResult(result, options, theme, context);
+  if (context?.isError || options.isPartial || typeof metadata?.command !== "string" || typeof metadata.id !== "string") return renderResult(showIds, result, options, theme, context);
   const component = new Container();
   component.addChild(outputPreview(theme.fg("toolOutput", uiText(metadata.command)), options.expanded, theme, "start"));
-  component.addChild(new Text(highlight(`Job [${metadata.id}] started.`), 0, 0));
+  component.addChild(new Text(highlight(`${showIds ? `Job [${metadata.id}]` : jobLabel(metadata)} started.`), 0, 0));
   return component;
-};
+}
 
-const renderResult: NonNullable<ToolDefinition["renderResult"]> = (result, { expanded, isPartial }, theme, context) => {
+function renderResult(showIds: boolean, ...[result, { expanded, isPartial }, theme, context]: ResultArgs) {
   const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
   const metadata = result.details as (JobMetadata & { status?: JobStatus }) | undefined;
+  if (!showIds && typeof metadata?.command === "string") context?.state?.setJobName?.(jobLabel(metadata));
   const background = metadata?.status && outcomeBackground(jobOutcome(metadata.status));
   const color = context?.isError ? "error" : "toolOutput";
   const successStatus = !context?.isError && !isPartial && metadata?.status && jobOutcome(metadata.status) === "success" ? metadata.status : undefined;
-  const [originalHeading = "", ...body] = uiText(successStatus ? text.trimEnd() : text).split("\n");
-  let heading = originalHeading;
+  const display = !showIds && metadata?.status && !context?.isError && !isPartial
+    ? formatStatus(metadata.status, { includeRuntime: !successStatus, showIds }) : text;
+  const [originalHeading = "", ...body] = uiText(successStatus ? display.trimEnd() : display).split("\n");
+  let heading = !showIds && display === text ? originalHeading.replace(/^(Job|Input sent to job) \[[0-9a-z]{2}\]/, (_, verb: string) => {
+    const name = typeof metadata?.command === "string" ? jobLabel(metadata) : "Job";
+    return verb === "Job" ? name : `Input sent to ${name}`;
+  }) : originalHeading;
   if (successStatus) {
     const prefix = `Job [${successStatus.id}] succeeded (${successStatus.runtimeSeconds}s):`;
     if (heading === formatJobSummary(successStatus)) heading = formatJobSummary(successStatus, false);
@@ -133,7 +140,7 @@ const renderResult: NonNullable<ToolDefinition["renderResult"]> = (result, { exp
   component.addChild(new Text(theme.fg(color, emphasize ? highlight(heading) : heading), 0, 0));
   if (body.length) component.addChild(outputPreview(theme.fg(color, body.join("\n")), expanded, theme));
   if (expanded && typeof metadata?.command === "string") {
-    const detail = formatMetadata(metadata);
+    const detail = formatMetadata(metadata, showIds);
     component.addChild(new Text(theme.fg("muted", uiText(successStatus ? detail.trimEnd() : detail)), 0, 0));
   }
   if (successStatus) component.addChild(new Text(`\n${theme.fg("muted", `Took ${formatJobDuration(successStatus.runtimeSeconds)}`)}`, 0, 0));
@@ -141,7 +148,7 @@ const renderResult: NonNullable<ToolDefinition["renderResult"]> = (result, { exp
   const box = new Box(0, 0, (line) => theme.bg(background, line));
   box.addChild(component);
   return box;
-};
+}
 
 export default function asyncJobsExtension(pi: ExtensionAPI): void {
   let manager: JobManager | undefined;
@@ -159,6 +166,22 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
   let removeOverviewHook: (() => void) | undefined;
   let notificationMode: NotificationMode = "none";
   const debounceMs = Number(process.env.PI_JOBS_DEBOUNCE_MS ?? 200);
+
+  const showIds = () => (pi.getSettings() as { asyncJobs?: { showIds?: boolean } }).asyncJobs?.showIds === true;
+  function renderJobCall(tool: string, id: string | undefined, theme: Theme, context: ResultArgs[3]) {
+    const header = new Text("", 0, 0);
+    const setName = (name: string) => header.setText(theme.fg("toolTitle", theme.bold(tool))
+      + (name ? theme.fg("accent", theme.bold(` ${name}`)) : id ? "" : theme.fg("muted", " ...")));
+    const active = id && manager?.get(id);
+    setName(id && showIds() ? `[${id}]` : active ? jobLabel(active) : "");
+    // Historical results own their names: short job IDs are recycled.
+    if (context?.state) context.state.setJobName = setName;
+    return header;
+  }
+
+  function notificationLabel(id: string, record?: { title?: string }): string {
+    return showIds() ? `Job [${id}]` : record?.title ? jobLabel({ title: record.title, command: "" }) : "Job";
+  }
 
   function notifyChange(event: "started" | "completed" | "input" | "terminated", message: string): void {
     if (notificationMode !== "all" && notificationMode !== event) return;
@@ -202,8 +225,8 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     try {
       const active = loadError ? [] : (manager?.active() ?? []).filter(({ running }) => running);
       const items = active.map(({ id, record }) => ({
-        title: `[${id}] ${jobLabel(record)}`, state: "running", kind: "job", subtitle: `Running · timeout ${record.timeout}s`, body: record.command,
-        detail: `${formatMetadata(jobMetadata(id, record))}\nStatus: Running\nTimeout: ${record.timeout}s`,
+        title: `${showIds() ? `[${id}] ` : ""}${jobLabel(record)}`, state: "running", kind: "job", subtitle: `Running · timeout ${record.timeout}s`, body: record.command,
+        detail: `${formatMetadata(jobMetadata(id, record), showIds())}\nStatus: Running\nTimeout: ${record.timeout}s`,
       }));
       if (!items.length) { pi.events.emit("overview:remove", "jobs"); return; }
       pi.events.emit("overview:publish", { id: "jobs", badge: "", sections: [{ title: "Running jobs", items }] });
@@ -257,7 +280,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
             const { id, record, outcome, runtimeSeconds } = job;
             const key = rowKey(job);
             hitRows.set(lines.length, key);
-            lines.push(theme.fg(WIDGET_OUTCOME_COLORS[outcome], formatJobLine(id, record.title ?? record.command, runtimeSeconds ?? Math.max(0, now - record.start_time), width)));
+            lines.push(theme.fg(WIDGET_OUTCOME_COLORS[outcome], formatJobLine(showIds() ? id : undefined, record.title ?? record.command, runtimeSeconds ?? Math.max(0, now - record.start_time), width)));
             if (key !== expandedJob) continue;
             const command = stripVTControlCharacters(record.command).replace(/\s+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim();
             lines.push(theme.fg("muted", `  ${outcome} · PID ${record.pid} · timeout ${record.timeout}s`));
@@ -305,7 +328,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
 
   function enqueue(completion: JobCompletion): void {
     history.set(completionKey(completion), completion);
-    notifyChange("completed", completion.record.title ? `Job finished (${jobOutcome(completion)}): [${completion.id}] ${completion.record.title}` : `Job [${completion.id}] finished: ${jobOutcome(completion)}.`);
+    notifyChange("completed", showIds() && completion.record.title ? `Job finished (${jobOutcome(completion)}): [${completion.id}] ${completion.record.title}` : `${notificationLabel(completion.id, completion.record)} finished: ${jobOutcome(completion)}.`);
     pending.push(completion);
     if (!flushTimer) flushTimer = setTimeout(() => void flush().catch(() => {}), Number.isFinite(debounceMs) ? debounceMs : 200);
     updateWidget();
@@ -322,9 +345,9 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
         ? jobs.map((job) => {
           const outcome = jobOutcome(job.completion);
           const successful = outcome === "success";
-          const status = formatStatus({ ...job.completion, running: false, tail: job.tail }, { includeRuntime: !successful });
-          const collapsed = successful ? status : formatCompletions([job]);
-          const text = showDetails ? `${formatMetadata(jobMetadata(job.completion.id, job.completion.record))}\n${status}` : collapsed;
+          const status = formatStatus({ ...job.completion, running: false, tail: job.tail }, { includeRuntime: !successful, showIds: showIds() });
+          const collapsed = successful ? status : formatCompletions([job], showIds());
+          const text = showDetails ? `${formatMetadata(jobMetadata(job.completion.id, job.completion.record), showIds())}\n${status}` : collapsed;
           const footer = successful ? `Took ${formatJobDuration(job.completion.runtimeSeconds)}` : undefined;
           return {
             text: footer ? `${text.trimEnd()}\n\n${footer}` : text,
@@ -476,7 +499,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
       if (typeof params.title !== "string" || !params.title.trim() || !jobLabel({ title: params.title, command: "" })) throw new Error("A visible, nonblank job title is required.");
       const { id: jobId, record } = await requireManager().start(params.command, params.timeout ?? DEFAULT_TIMEOUT, ctx.cwd, params.title);
       updateWidget();
-      notifyChange("started", record.title ? `Job started: [${jobId}] ${record.title}` : `Job [${jobId}] started.`);
+      notifyChange("started", showIds() && record.title ? `Job started: [${jobId}] ${record.title}` : `${notificationLabel(jobId, record)} started.`);
       return {
         content: [{ type: "text", text: `Job [${jobId}] started in background. Continue independent work or end your turn; completion will notify you automatically.` }],
         details: jobMetadata(jobId, record),
@@ -488,7 +511,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
       const label = args.title ? jobLabel({ title: args.title, command: "" }) : args.command ?? "...";
       return new Text(theme.fg("toolTitle", theme.bold(`$ ${label}`)) + theme.fg("muted", ` (${suffix}) [async]`), 0, 0);
     },
-    renderResult: renderStartedResult,
+    renderResult: (...args) => renderStartedResult(showIds(), ...args),
   });
 
   pi.registerTool({
@@ -509,10 +532,10 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
         details: { ...jobMetadata(params.id, status.record), status },
       };
     },
-    renderCall(args, theme) {
-      return new Text(theme.fg("toolTitle", theme.bold("bash_check")) + (args.id ? theme.fg("accent", theme.bold(` [${args.id}]`)) : theme.fg("muted", " ...")), 0, 0);
+    renderCall(args, theme, context) {
+      return renderJobCall("bash_check", args.id, theme, context);
     },
-    renderResult,
+    renderResult: (...args) => renderResult(showIds(), ...args),
   });
 
   pi.registerTool({
@@ -527,17 +550,19 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async execute(_toolCallId, params) {
-      requireManager().send(params.id, params.input);
-      notifyChange("input", `Input sent to job [${params.id}].`);
+      const jobs = requireManager();
+      jobs.send(params.id, params.input);
+      const record = jobs.get(params.id);
+      notifyChange("input", `Input sent to ${showIds() ? `job [${params.id}]` : notificationLabel(params.id, record)}.`);
       return {
         content: [{ type: "text", text: `Input sent to job [${params.id}].` }],
-        details: { id: params.id },
+        details: record ? jobMetadata(params.id, record) : { id: params.id },
       };
     },
-    renderCall(args, theme) {
-      return new Text(theme.fg("toolTitle", theme.bold("bash_send")) + (args.id ? theme.fg("accent", theme.bold(` [${args.id}]`)) : theme.fg("muted", " ...")), 0, 0);
+    renderCall(args, theme, context) {
+      return renderJobCall("bash_send", args.id, theme, context);
     },
-    renderResult,
+    renderResult: (...args) => renderResult(showIds(), ...args),
   });
 
   pi.registerTool({
@@ -551,16 +576,16 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params) {
       const record = await requireManager().kill(params.id);
       updateWidget();
-      notifyChange("terminated", `Job [${params.id}] terminated.`);
+      notifyChange("terminated", `${notificationLabel(params.id, record)} terminated.`);
       return {
         content: [{ type: "text", text: `Job [${params.id}] terminated.` }],
         details: jobMetadata(params.id, record),
       };
     },
-    renderCall(args, theme) {
-      return new Text(theme.fg("toolTitle", theme.bold("bash_kill")) + (args.id ? theme.fg("accent", theme.bold(` [${args.id}]`)) : theme.fg("muted", " ...")), 0, 0);
+    renderCall(args, theme, context) {
+      return renderJobCall("bash_kill", args.id, theme, context);
     },
-    renderResult,
+    renderResult: (...args) => renderResult(showIds(), ...args),
   });
 
   pi.registerCommand("jobs", {
@@ -575,8 +600,8 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
         const ids = (manager?.active() ?? []).map(({ id }) => id);
         for (const jobId of ids) {
           try {
-            await manager?.kill(jobId);
-            notifyChange("terminated", `Job [${jobId}] terminated.`);
+            const record = await manager?.kill(jobId);
+            notifyChange("terminated", `${notificationLabel(jobId, record)} terminated.`);
           } catch {
             // Keep terminating the rest.
           }
@@ -590,8 +615,8 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
         try {
           const record = await requireManager().kill(jobId);
           updateWidget();
-          notifyChange("terminated", `Job [${jobId}] terminated.`);
-          ctx.ui.notify(`Job ${jobId} (PGID ${record.pgid}) terminated.`, "info");
+          notifyChange("terminated", `${notificationLabel(jobId, record)} terminated.`);
+          ctx.ui.notify(`${showIds() ? `Job ${jobId}` : jobLabel(record)} (PGID ${record.pgid}) terminated.`, "info");
         } catch (error) {
           ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
         }
@@ -604,14 +629,14 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
       const active = manager?.active() ?? [];
       const items = await Promise.all([
         ...active.map(async ({ id, record, running }) => {
-          let detail = formatMetadata(jobMetadata(id, record));
-          try { detail += `\n\n${formatStatus(await requireManager().check(id))}`; }
+          let detail = formatMetadata(jobMetadata(id, record), showIds());
+          try { detail += `\n\n${formatStatus(await requireManager().check(id), { showIds: showIds() })}`; }
           catch (error) { detail += `\nStatus unavailable: ${error instanceof Error ? error.message : String(error)}`; }
-          return { title: formatJobLine(id, record.title ?? record.command, Math.max(0, Math.floor(Date.now() / 1000) - record.start_time)), detail, color: WIDGET_OUTCOME_COLORS[jobOutcome({ running })] };
+          return { title: formatJobLine(showIds() ? id : undefined, record.title ?? record.command, Math.max(0, Math.floor(Date.now() / 1000) - record.start_time)), detail, color: WIDGET_OUTCOME_COLORS[jobOutcome({ running })] };
         }),
         ...[...history.values()].reverse().map(async (completion) => ({
-          title: formatJobLine(completion.id, completion.record.title ?? completion.record.command, completion.runtimeSeconds),
-          detail: `${formatMetadata(jobMetadata(completion.id, completion.record))}\n\n${formatStatus({ ...completion, running: false, tail: completion.tail ?? { text: "[No archived log preview is available; historical log paths may be reused.]", truncated: false } })}${pending.some((job) => completionKey(job) === completionKey(completion)) ? "\nAwaiting agent delivery." : ""}`,
+          title: formatJobLine(showIds() ? completion.id : undefined, completion.record.title ?? completion.record.command, completion.runtimeSeconds),
+          detail: `${formatMetadata(jobMetadata(completion.id, completion.record), showIds())}\n\n${formatStatus({ ...completion, running: false, tail: completion.tail ?? { text: "[No archived log preview is available; historical log paths may be reused.]", truncated: false } }, { showIds: showIds() })}${pending.some((job) => completionKey(job) === completionKey(completion)) ? "\nAwaiting agent delivery." : ""}`,
           color: WIDGET_OUTCOME_COLORS[jobOutcome(completion)],
           background: outcomeBackground(jobOutcome(completion)),
         })),
