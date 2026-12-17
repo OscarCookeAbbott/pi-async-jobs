@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.0
+
+- Add running-job reminders with a five-minute default and configurable intervals in settings and per job. Reminders don't start agent turns.
+
 ## 0.12.0
 
 - Show job titles instead of IDs by default. Set `asyncJobs.showIds` to `true` to restore IDs in the UI.

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const DEFAULT_TIMEOUT = 60;
+export const DEFAULT_REMINDER_INTERVAL = 300;
 export const MAX_TIMEOUT = Math.floor(2147483647 / 1000);
 export const MAX_LOG_BYTES = 10 * 1024 * 1024;
 export const TAIL_LINES = 50;
@@ -22,6 +23,7 @@ export interface JobRecord {
   log_path: string;
   start_time: number;
   timeout: number;
+  reminderInterval?: number;
 }
 
 export interface Registry {
@@ -98,6 +100,10 @@ export function allocateId(registry: Registry, seed = randomBytes(16).toString("
   throw new Error("Job ID space exhausted.");
 }
 
+export function isReminderInterval(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_TIMEOUT;
+}
+
 export function parseRegistry(value: unknown): Registry {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("Job registry must be a JSON object.");
   const registry: Registry = {};
@@ -110,6 +116,7 @@ export function parseRegistry(value: unknown): Registry {
       typeof record.pgid !== "number" || typeof record.command !== "string" ||
       typeof record.log_path !== "string" || typeof record.start_time !== "number" ||
       typeof record.timeout !== "number" || !Number.isSafeInteger(record.timeout) || record.timeout < 0 || record.timeout > MAX_TIMEOUT ||
+      (record.reminderInterval !== undefined && !isReminderInterval(record.reminderInterval)) ||
       (record.title !== undefined && (typeof record.title !== "string" || !record.title.trim()))
     ) {
       throw new Error(`Invalid registry entry for job ${id}.`);
@@ -122,6 +129,7 @@ export function parseRegistry(value: unknown): Registry {
       log_path: record.log_path,
       start_time: record.start_time,
       timeout: record.timeout === 0 ? DEFAULT_TIMEOUT : record.timeout,
+      ...(record.reminderInterval === undefined ? {} : { reminderInterval: record.reminderInterval }),
     };
   }
   return registry;
@@ -222,10 +230,11 @@ export class JobManager {
     return { restored, reaped };
   }
 
-  async start(command: string, timeout = DEFAULT_TIMEOUT, cwd?: string, title?: string): Promise<{ id: string; record: JobRecord }> {
+  async start(command: string, timeout = DEFAULT_TIMEOUT, cwd?: string, title?: string, reminderInterval?: number): Promise<{ id: string; record: JobRecord }> {
     if (!command.trim()) throw new Error("Command must not be empty.");
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT) throw new Error(`Timeout must be a positive integer between 1 and ${MAX_TIMEOUT} seconds.`);
     if (title !== undefined && (typeof title !== "string" || !title.trim())) throw new Error("Job title must not be blank.");
+    if (reminderInterval !== undefined && !isReminderInterval(reminderInterval)) throw new Error(`Reminder interval must be a whole number from 0 to ${MAX_TIMEOUT} seconds.`);
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const id = allocateId(this.registry);
     const logPath = join(this.dir, `${id}.log`);
@@ -248,7 +257,7 @@ export class JobManager {
       this.stdinClosed.add(id);
       child.stdin?.end(command);
     }
-    const record: JobRecord = { pid: child.pid, pgid: child.pid, command, ...(title === undefined ? {} : { title: title.trim() }), log_path: logPath, start_time: startTime, timeout };
+    const record: JobRecord = { pid: child.pid, pgid: child.pid, command, ...(title === undefined ? {} : { title: title.trim() }), log_path: logPath, start_time: startTime, timeout, ...(reminderInterval === undefined ? {} : { reminderInterval }) };
     this.completed.delete(id);
     this.finished.delete(id);
     this.registry[id] = record;

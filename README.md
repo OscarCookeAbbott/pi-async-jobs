@@ -10,7 +10,7 @@ Requires Node 22.19 or newer and Pi. Tested against **Pi 1.2.0**; older Pi relea
 pi install git:github.com/OscarCookeAbbott/pi-async-jobs
 ```
 
-Before loading this update, wait for jobs in all Pi instances to finish; older versions can signal adopted foreign jobs during shutdown (see State and recovery). Then start a new session or run `/reload`. For a pinned release, append `@v0.12.0` to the source. Unpinned installs follow the repository's default branch when running `pi update --extensions`.
+Before loading this update, wait for jobs in all Pi instances to finish; older versions can signal adopted foreign jobs during shutdown (see State and recovery). Then start a new session or run `/reload`. For a pinned release, append `@v0.13.0` to the source. Unpinned installs follow the repository's default branch when running `pi update --extensions`.
 
 Use `pi install --local <source>` for a project-scoped installation; Pi loads it after project trust is granted. To uninstall:
 
@@ -30,12 +30,14 @@ Each job gets a two-character ID (`00`–`zz`, 1,296 possible values) that is re
 
 | Tool | Arguments | Behaviour |
 | --- | --- | --- |
-| `bash_async` | `command` and a required descriptive `title`; optional `timeout` (positive seconds, default 60) | Spawns a detached process group, writes the registry entry, and starts the log stream. Returns a compact acknowledgement and continuation/no-polling guidance to the agent. The TUI shows only the command and a bold blue `Job [<id>] started.`; expanding reveals the full command, not process/debug metadata. Inspect metadata with `/jobs`, `bash_check` or expanded completion messages |
+| `bash_async` | `command` and a required descriptive `title`; optional `timeout` (positive seconds, default 60) and `reminder_interval` (seconds) | Spawns a detached process group, writes the registry entry, and starts the log stream. Returns a compact acknowledgement and continuation/no-polling guidance to the agent. The TUI shows only the command and a bold blue `Job [<id>] started.`; expanding reveals the full command, not process/debug metadata. Inspect metadata with `/jobs`, `bash_check` or expanded completion messages |
 | `bash_check` | `id`; optional `tail_lines` (default 50) | Reports `running` or the exit code and returns the last log lines |
 | `bash_send` | `id`, `input` | Writes `input` plus a newline to the process stdin |
 | `bash_kill` | `id` | Sends `SIGINT` to the process group, falling back to `SIGKILL` after a five-second grace period |
 
 Every job has a finite timeout. `0`, negatives, fractions and values above 2,147,483 seconds (Node's timer limit, about 24.8 days) are rejected; omitting `timeout` uses 60 seconds. Legacy saved jobs with `timeout: 0` migrate to a 60-second deadline measured from their original start time, so already-overdue legacy jobs are terminated after reload.
+
+Running jobs post a reminder in the Pi conversation every five minutes by default. Set `asyncJobs.reminderInterval` in Pi settings (seconds), or pass `reminder_interval` to `bash_async` to override one job. `0` turns reminders off at either level. Reminders do not start agent turns or replace completion notifications.
 
 Every new `bash_async` call requires a visible, nonblank descriptive `title`, for example `{ "command": "npm test", "title": "Run test suite", "timeout": 120 }`. The title replaces the command in primary tool headers, widget rows, lists and completion summaries. The command still executes unchanged and remains available in expanded debug metadata. Titles are persisted across reloads; older saved untitled jobs continue to display their command.
 

@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { createBrowser } from "./browser.ts";
 import { completionKey, restoreCompletions, type HistoryCompletion } from "./history.ts";
 import { formatCompletions, formatJobDuration, formatJobLine, formatJobSummary, formatMetadata, formatStatus, jobLabel, jobMetadata, jobOutcome, type CompletionFeedback, type JobMetadata, type JobOutcome } from "./format.ts";
-import { DEFAULT_TIMEOUT, MAX_TIMEOUT, JobManager, TAIL_LINES, sessionJobsDir, tailFile, type JobCompletion, type JobStatus, type ShellCommand } from "./jobs.ts";
+import { DEFAULT_REMINDER_INTERVAL, DEFAULT_TIMEOUT, MAX_TIMEOUT, JobManager, TAIL_LINES, isReminderInterval, sessionJobsDir, tailFile, type JobCompletion, type JobRecord, type JobStatus, type ShellCommand } from "./jobs.ts";
 
 type NotificationMode = "none" | "started" | "completed" | "all";
 
@@ -159,6 +159,8 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
   const pendingBatches = new Map<string, JobCompletion[]>();
   let flushTimer: NodeJS.Timeout | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let reminderInterval = DEFAULT_REMINDER_INTERVAL;
+  const reminderTimers = new Map<JobRecord, NodeJS.Timeout>();
   let requestWidgetRender: (() => void) | undefined;
   let expandedJob: string | undefined;
   let removeExitHook: (() => void) | undefined;
@@ -326,13 +328,49 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     }
   }
 
+  function clearReminders(): void {
+    for (const timer of reminderTimers.values()) clearInterval(timer);
+    reminderTimers.clear();
+  }
+
+  function remindWhileRunning(id: string, record: JobRecord): void {
+    const interval = record.reminderInterval ?? reminderInterval;
+    if (!interval || manager?.get(id) !== record) return;
+    const timer = setInterval(() => {
+      if (manager?.get(id) !== record) {
+        clearInterval(timer);
+        reminderTimers.delete(record);
+        return;
+      }
+      const elapsed = formatJobDuration(Math.max(0, Math.floor(Date.now() / 1000) - record.start_time));
+      const title = record.title ? jobLabel(record) : "Job";
+      const displayText = `${title} still running after ${elapsed}.`;
+      try {
+        pi.sendMessage({ customType: "async-jobs-reminder", content: `[${id}] ${displayText}`, display: true,
+          details: { displayText } }, { triggerTurn: false });
+      } catch { /* Reminders must not affect the job. */ }
+    }, interval * 1000);
+    timer.unref?.();
+    reminderTimers.set(record, timer);
+  }
+
   function enqueue(completion: JobCompletion): void {
+    clearInterval(reminderTimers.get(completion.record));
+    reminderTimers.delete(completion.record);
     history.set(completionKey(completion), completion);
     notifyChange("completed", showIds() && completion.record.title ? `Job finished (${jobOutcome(completion)}): [${completion.id}] ${completion.record.title}` : `${notificationLabel(completion.id, completion.record)} finished: ${jobOutcome(completion)}.`);
     pending.push(completion);
     if (!flushTimer) flushTimer = setTimeout(() => void flush().catch(() => {}), Number.isFinite(debounceMs) ? debounceMs : 200);
     updateWidget();
   }
+
+  pi.registerMessageRenderer<{ displayText: string }>("async-jobs-reminder", (message, { outputPad }, theme) => {
+    const text = showIds() ? message.content : message.details?.displayText;
+    if (typeof text !== "string") return undefined;
+    const box = new Box(outputPad ?? 1, 1, (line) => theme.bg("customMessageBg", line));
+    box.addChild(new Text(theme.fg("muted", text), 0, 0));
+    return box;
+  });
 
   pi.registerMessageRenderer<{ jobs: CompletionFeedback[]; notificationId?: string }>("async-jobs-completion", (message, { expanded, outputPad }, theme) => {
     const content = typeof message.content === "string" ? message.content : message.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
@@ -406,6 +444,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     stopWidgetRefresh();
+    clearReminders();
     manager?.dispose();
     manager = undefined;
     removeExitHook?.();
@@ -420,8 +459,14 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     removeNotificationHook?.();
     removeNotificationHook = undefined;
     notificationMode = "none";
+    const settings = (pi.getSettings() as { asyncJobs?: { notifications?: unknown; reminderInterval?: unknown } }).asyncJobs;
+    const configuredInterval = settings?.reminderInterval;
+    reminderInterval = isReminderInterval(configuredInterval) ? configuredInterval : DEFAULT_REMINDER_INTERVAL;
+    if (configuredInterval !== undefined && !isReminderInterval(configuredInterval)) {
+      ctx.ui.notify(`asyncJobs.reminderInterval must be a whole number from 0 to ${MAX_TIMEOUT} seconds. Using ${DEFAULT_REMINDER_INTERVAL}s.`, "warning");
+    }
     try {
-      const configured = (pi.getSettings() as { asyncJobs?: { notifications?: unknown } }).asyncJobs?.notifications;
+      const configured = settings?.notifications;
       if (configured !== undefined && !["none", "started", "completed", "all"].includes(configured as string)) throw new Error("asyncJobs.notifications must be none, started, completed, or all.");
       notificationMode = (configured ?? "none") as NotificationMode;
     } catch (error) {
@@ -438,6 +483,9 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
       ctx.ui.notify(`Async jobs registry failed to load: ${loadError}`, "error");
     }
     manager?.subscribe(enqueue);
+    for (const { id, record, running } of manager?.active() ?? []) {
+      if (running) remindWhileRunning(id, record);
+    }
     removeNotificationHook = pi.events.on("notifications:prepare", (value) => {
       if (typeof value !== "object" || value === null || loadError) return;
       const draft = value as { event?: unknown; message?: string };
@@ -455,7 +503,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
   });
 
   // A supervising process can stop jobs before Pi waits for the active turn to abort.
-  pi.events.on("session:stopping", () => { manager?.killAllSync(); });
+  pi.events.on("session:stopping", () => { clearReminders(); manager?.killAllSync(); });
 
   pi.on("session_shutdown", () => {
     notificationMode = "none";
@@ -464,6 +512,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     removeNotificationHook?.();
     removeNotificationHook = undefined;
     stopWidgetRefresh();
+    clearReminders();
     manager?.killAllSync();
     removeExitHook?.();
     removeExitHook = undefined;
@@ -481,7 +530,7 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "bash_async",
     label: "Async Bash",
-    description: "Run lengthy commands without blocking the agent, with automatic completion notifications. Do not poll.",
+    description: "Run lengthy commands without blocking the agent, with automatic completion notifications. Running jobs post periodic reminders. Do not poll.",
     promptSnippet: "Run lengthy commands without blocking the agent, with automatic completion notifications.",
     promptGuidelines: [
       "Always provide a short descriptive title stating the job's purpose, rather than copying a long command.",
@@ -491,13 +540,15 @@ export default function asyncJobsExtension(pi: ExtensionAPI): void {
     parameters: Type.Object({
       command: Type.String({ minLength: 1, description: "Shell command to execute." }),
       timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT, description: "Maximum execution time in seconds; must be positive. Defaults to 60." })),
+      reminder_interval: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMEOUT, description: "Seconds between reminders while running. Defaults to asyncJobs.reminderInterval (300s if unset); 0 disables reminders." })),
       title: Type.String({ minLength: 1, pattern: "\\S", description: "Required short, descriptive job title shown instead of the command." }),
     }, { additionalProperties: false }),
     executionMode: "sequential",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (typeof params.title !== "string" || !params.title.trim() || !jobLabel({ title: params.title, command: "" })) throw new Error("A visible, nonblank job title is required.");
-      const { id: jobId, record } = await requireManager().start(params.command, params.timeout ?? DEFAULT_TIMEOUT, ctx.cwd, params.title);
+      const { id: jobId, record } = await requireManager().start(params.command, params.timeout ?? DEFAULT_TIMEOUT, ctx.cwd, params.title, params.reminder_interval);
+      remindWhileRunning(jobId, record);
       updateWidget();
       notifyChange("started", showIds() && record.title ? `Job started: [${jobId}] ${record.title}` : `${notificationLabel(jobId, record)} started.`);
       return {

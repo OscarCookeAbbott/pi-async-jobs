@@ -577,6 +577,39 @@ test("fullscreen widget clicks reveal only the selected job command and metadata
   await h.call("bash_kill", { id: second.details!.id });
 });
 
+for (const configured of [undefined, 10]) {
+  test(`running jobs use ${configured === undefined ? "the five-minute default" : "the configured cadence"} with per-job overrides`, async (t) => {
+    const h = await setup(t, { configure: async () => ({ asyncJobs: { reminderInterval: configured } }) });
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+    const start = async (title: string, reminder_interval?: number) => (await h.call("bash_async", {
+      title, command: "cat", timeout: 900, ...(reminder_interval === undefined ? {} : { reminder_interval }),
+    })).details!.id;
+    const base = await start("Default cadence");
+    const fast = await start("Faster cadence", 2);
+    const quiet = await start("No reminders", 0);
+    const registry = JSON.parse(await readFile(join(sessionJobsDir(h.sessionId), "registry.json"), "utf8"));
+    assert.equal(registry[fast].reminderInterval, 2);
+    assert.equal(registry[quiet].reminderInterval, 0);
+    const reminders = () => h.messages.filter(({ message }) => message.customType === "async-jobs-reminder");
+    t.mock.timers.tick(1999);
+    assert.equal(reminders().length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(reminders().length, 1);
+    assert.match(reminders()[0].message.content, new RegExp(`^\\[${fast}\\] Faster cadence still running`));
+    assert.deepEqual(reminders()[0].options, { triggerTurn: false });
+    t.mock.timers.tick(2000);
+    assert.equal(reminders().length, 2);
+    await h.call("bash_kill", { id: fast });
+    t.mock.timers.tick(((configured ?? 300) - 4) * 1000 - 1);
+    assert.equal(reminders().length, 2);
+    t.mock.timers.tick(1);
+    assert.deepEqual(reminders().map(({ message }) => message.details.displayText.split(" still running")[0]), ["Faster cadence", "Faster cadence", "Default cadence"]);
+    assert.ok(reminders().at(-1)!.message.content.startsWith(`[${base}] `));
+    await h.call("bash_kill", { id: base });
+    await h.call("bash_kill", { id: quiet });
+  });
+}
+
 test("running durations redraw once per second without rebuilding widgets or messaging the agent", async (t) => {
   const h = await setup(t);
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
